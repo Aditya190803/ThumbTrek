@@ -5,7 +5,7 @@
 // tracking a floating one: an SDK that changes under a static page changes it without a
 // deploy, and there is no lockfile here to catch it.
 
-const SDK = 'https://www.gstatic.com/firebasejs/12.9.0';
+const SDK = 'https://www.gstatic.com/firebasejs/13.4.0';
 
 /** Thrown when firebase-config.js is missing or still holds the example placeholders. */
 export class NotConfiguredError extends Error {
