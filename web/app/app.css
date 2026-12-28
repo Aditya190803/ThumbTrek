@@ -764,6 +764,10 @@ body[data-auth="out"] #signin-head:not([hidden]) {
   color: var(--text-dim);
 }
 
+.daylog-more {
+  margin: var(--s-4) 0 var(--s-3);
+}
+
 .badge-earned .row-value {
   color: var(--good);
 }

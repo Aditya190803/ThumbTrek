@@ -245,6 +245,8 @@ function showView(name) {
     else tab.removeAttribute('aria-current');
   }
   if (changed) window.scrollTo(0, 0);
+  // A tab that was hidden while data arrived is painted now, not on the next snapshot.
+  if (state.user && dirtyViews.has(name)) paintView(name);
 }
 
 function setOffline(offline) {
@@ -384,20 +386,49 @@ async function onAuthChanged(user) {
 // Render
 // ---------------------------------------------------------------------------------------
 
+/**
+ * Views whose data changed while they were hidden. The active view is painted on the
+ * next frame; the others wait until [showView] brings them on screen.
+ */
+const dirtyViews = new Set();
+let renderScheduled = false;
+
 function renderAll() {
   if (!state.user) return;
+  for (const view of VIEWS) dirtyViews.add(view);
+  if (renderScheduled) return;
+  renderScheduled = true;
+  // Snapshots from the row, the days and the limit can land in one turn. One frame
+  // paints the visible section once instead of three full passes.
+  requestAnimationFrame(() => {
+    renderScheduled = false;
+    if (!state.user) {
+      dirtyViews.clear();
+      return;
+    }
+    renderConnection();
+    if (dirtyViews.has(state.view)) paintView(state.view);
+  });
+}
+
+/** Draws [name] from the current state and clears its dirty flag. */
+function paintView(name) {
   // A dashboard left open overnight would otherwise keep calling yesterday "today", and
   // every streak, bucket and period gate below is anchored on this one string.
   state.today = todayIso();
-  const derived = derive();
-  renderConnection();
-  renderToday(derived);
-  renderHistory(derived);
-  renderRecords(derived);
-  renderReport();
-  renderBoard();
-  renderFriends();
-  renderGroups();
+  if (name === 'today') {
+    renderToday(derive());
+  } else if (name === 'history') {
+    const derived = derive();
+    renderHistory(derived);
+    renderRecords(derived);
+    renderReport();
+  } else if (name === 'friends') {
+    renderBoard();
+    renderFriends();
+    renderGroups();
+  }
+  dirtyViews.delete(name);
 }
 
 function renderConnection() {
