@@ -10,6 +10,7 @@ import com.google.firebase.Timestamp
 import com.google.firebase.auth.AuthCredential
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.firestore.AggregateSource
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
@@ -22,6 +23,9 @@ import com.thumbtrek.app.data.DailyScroll
 import com.thumbtrek.app.data.Prefs
 import com.thumbtrek.app.stats.monthKey
 import com.thumbtrek.app.stats.weekKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.tasks.await
@@ -57,6 +61,26 @@ data class LeaderboardEntry(
 
 /** Someone who added your code and is waiting for you to accept. */
 data class FriendRequest(val uid: String, val displayName: String, val photoUrl: String)
+
+/**
+ * One read of `users/{uid}/friends`, already split.
+ *
+ * Accepted edges are everyone who is not `pending` — edges written before requests
+ * existed have no status and still count. Identities are the real names those accepted
+ * edges carry. Pending is the requests still waiting on me.
+ */
+data class FriendGraph(
+    val accepted: List<String> = emptyList(),
+    val identities: Map<String, Pair<String, String>> = emptyMap(),
+    val pending: List<PendingEdge> = emptyList(),
+)
+
+/** A request edge, reduced to the fields the board renders. */
+data class PendingEdge(
+    val uid: String,
+    val name: String?,
+    val photo: String?,
+)
 
 /** One of last week's top three, from the weekly archive. */
 data class PodiumEntry(val displayName: String, val photoUrl: String, val um: Long)
@@ -219,7 +243,12 @@ class SocialRepository(private val context: Context) {
      * Returns who is currently writing into the row, so the UI can show the phone/browser
      * split. No-op until the user opts in.
      */
-    suspend fun syncScore(weekPixels: Long, monthPixels: Long, totalPixels: Long): SyncStatus {
+    suspend fun syncScore(
+        weekPixels: Long,
+        monthPixels: Long,
+        totalPixels: Long,
+        acceptedFriends: (suspend () -> List<String>)? = null,
+    ): SyncStatus {
         val current = auth.currentUser?.uid ?: return SyncStatus()
         if (!prefs.leaderboardOptIn.value) return SyncStatus()
         val dpi = densityDpi
@@ -307,7 +336,10 @@ class SocialRepository(private val context: Context) {
         // Re-stamp my real identity onto accepted friends' lists: Google names and photos
         // change, and edges written before identity existed carry nothing. This is also
         // the migration — one publish heals every old friendship without a backfill job.
-        refreshEdgeIdentity(current)
+        // A refresh that already read the friend list passes it in, so this does not
+        // open the collection a second time.
+        val accepted = acceptedFriends?.invoke() ?: friendGraph().accepted
+        refreshEdgeIdentity(current, accepted)
         return SyncStatus(sources, prefs.lastSyncedAt.takeIf { it > 0L })
     }
 
@@ -317,14 +349,11 @@ class SocialRepository(private val context: Context) {
      * edges they read); my own list is untouched — it carries their handwriting, not mine.
      * Friend lists are small, so one batch per publish is cheaper than tracking renames.
      */
-    private suspend fun refreshEdgeIdentity(current: String) {
-        val friends = friendsOf(current).get().await().documents
-            .filter { it.getString(FIELD_STATUS) != STATUS_PENDING }
-            .map { it.id }
-        if (friends.isEmpty()) return
+    private suspend fun refreshEdgeIdentity(current: String, accepted: List<String>) {
+        if (accepted.isEmpty()) return
         val patch = requestIdentityFields(displayName, photoUrl)
         val batch = db.batch()
-        friends.forEach { friend ->
+        accepted.forEach { friend ->
             batch.set(friendsOf(friend).document(current), patch, SetOptions.merge())
         }
         batch.commit().await()
@@ -437,53 +466,67 @@ class SocialRepository(private val context: Context) {
     // real name in an edge is visible to exactly one friend, never the board. Readers
     // use the identity on their OWN list — i.e. the other side's handwriting.
 
-    /** Accepted friends only; edges predating request semantics count as accepted. */
-    suspend fun friendUids(): List<String> {
-        val current = auth.currentUser?.uid ?: return emptyList()
-        return friendsOf(current).get().await().documents
-            .filter { it.getString(FIELD_STATUS) != STATUS_PENDING }
-            .map { it.id }
+    /**
+     * Accepted friends, their edge identities, and incoming requests, from one read of
+     * `users/{uid}/friends`. Callers that need more than one of those three used to
+     * open the collection once per question.
+     */
+    suspend fun friendGraph(): FriendGraph {
+        val current = auth.currentUser?.uid ?: return FriendGraph()
+        val docs = friendsOf(current).get().await().documents
+        val accepted = ArrayList<String>(docs.size)
+        val identities = LinkedHashMap<String, Pair<String, String>>()
+        val pending = ArrayList<PendingEdge>()
+        for (doc in docs) {
+            if (doc.getString(FIELD_STATUS) == STATUS_PENDING) {
+                pending += PendingEdge(
+                    uid = doc.id,
+                    name = doc.getString(FIELD_NAME)?.takeIf { it.isNotBlank() },
+                    photo = doc.getString(FIELD_PHOTO)?.takeIf { it.isNotBlank() },
+                )
+            } else {
+                accepted += doc.id
+                val name = doc.getString(FIELD_NAME)?.takeIf { it.isNotBlank() } ?: continue
+                identities[doc.id] = name to doc.getString(FIELD_PHOTO).orEmpty()
+            }
+        }
+        return FriendGraph(accepted, identities, pending)
     }
 
     /**
-     * Real identities as friends declared them, keyed by friend uid — read from the edge
-     * docs on MY list, which carry the OTHER side's handwriting. Absent for old edges
-     * (written before identity) and for anyone who never re-synced since.
+     * Requests I've received and not answered yet.
+     *
+     * [graph] is the friend read this refresh already did. Without it, this fetches
+     * the collection itself. The requester's edge carries their real identity; the
+     * public row is the fallback for requests sent by old builds, and only those
+     * incomplete edges are looked up. Chunks of that lookup run together.
      */
-    suspend fun friendIdentities(): Map<String, Pair<String, String>> {
-        val current = auth.currentUser?.uid ?: return emptyMap()
-        return friendsOf(current).get().await().documents
-            .filter { it.getString(FIELD_STATUS) != STATUS_PENDING }
-            .mapNotNull { doc ->
-                val name = doc.getString(FIELD_NAME)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                doc.id to (name to doc.getString(FIELD_PHOTO).orEmpty())
-            }
-            .toMap()
-    }
-
-    /** Requests I've received and not answered yet, newest bookkeeping aside. */
-    suspend fun incomingRequests(): List<FriendRequest> {
-        val current = auth.currentUser?.uid ?: return emptyList()
-        val pending = friendsOf(current).get().await().documents
-            .filter { it.getString(FIELD_STATUS) == STATUS_PENDING }
+    suspend fun incomingRequests(graph: FriendGraph? = null): List<FriendRequest> {
+        val pending = graph?.pending ?: friendGraph().pending
         if (pending.isEmpty()) return emptyList()
-        // The requester's edge carries their real identity; the public row is the
-        // fallback for requests sent by old builds. Keyed by uid so each request shows
-        // the name its sender put on it, not whatever the row query returns first.
-        val rows = pending.map { it.id }.chunked(QUERY_CHUNK).flatMap { chunk ->
-            db.collection("users")
-                .whereIn(FieldPath.documentId(), chunk)
-                .get()
-                .await()
-                .documents
-        }.associateBy { it.id }
+        val unresolved = pending.filter { it.name == null || it.photo == null }
+        val rows = if (unresolved.isEmpty()) {
+            emptyMap()
+        } else {
+            coroutineScope {
+                unresolved.map { it.uid }.distinct().chunked(QUERY_CHUNK).map { chunk ->
+                    async {
+                        db.collection("users")
+                            .whereIn(FieldPath.documentId(), chunk)
+                            .get()
+                            .await()
+                            .documents
+                    }
+                }.flatMap { it.await() }
+            }.associateBy { it.id }
+        }
         return pending.map { edge ->
-            val row = rows[edge.id]
-            val name = edge.getString(FIELD_NAME)?.takeIf { it.isNotBlank() }
-                ?: row?.let(::entryName) ?: "Trekker"
-            val photo = edge.getString(FIELD_PHOTO)?.takeIf { it.isNotBlank() }
-                ?: row?.let(::entryPhoto).orEmpty()
-            FriendRequest(edge.id, name, photo)
+            val row = rows[edge.uid]
+            FriendRequest(
+                edge.uid,
+                edge.name ?: row?.let(::entryName) ?: "Trekker",
+                edge.photo ?: row?.let(::entryPhoto).orEmpty(),
+            )
         }
     }
 
@@ -561,20 +604,29 @@ class SocialRepository(private val context: Context) {
      * the way my friends read me. Friends whose edges predate identity fall back to
      * whatever their public row publishes.
      */
-    suspend fun friendBoard(friends: List<String>, period: Period): List<LeaderboardEntry> {
+    suspend fun friendBoard(
+        friends: List<String>,
+        period: Period,
+        identities: Map<String, Pair<String, String>>,
+    ): List<LeaderboardEntry> {
         val current = auth.currentUser?.uid ?: return emptyList()
         val ids = (listOf(current) + friends).distinct()
-        val entries = mutableListOf<LeaderboardEntry>()
         val dpi = densityDpi
-        for (chunk in ids.chunked(QUERY_CHUNK)) {
-            db.collection("users")
-                .whereIn(FieldPath.documentId(), chunk)
-                .get()
-                .await()
-                .documents
-                .mapTo(entries) { it.toEntry(dpi) }
+        // whereIn chunks do not depend on each other. Awaiting them in list order keeps
+        // the tie-break the sequential walk used to produce.
+        val entries = coroutineScope {
+            ids.chunked(QUERY_CHUNK).map { chunk ->
+                async {
+                    db.collection("users")
+                        .whereIn(FieldPath.documentId(), chunk)
+                        .get()
+                        .await()
+                        .documents
+                        .map { it.toEntry(dpi) }
+                }
+            }.flatMap { it.await() }
         }
-        val names = friendIdentities() + (current to (displayName to photoUrl))
+        val names = identities + (current to (displayName to photoUrl))
         return entries
             .map { entry ->
                 val edge = names[entry.uid]
@@ -600,6 +652,57 @@ class SocialRepository(private val context: Context) {
 
     /** True while another page might exist for the currently open global board. */
     fun globalHasMore(): Boolean = !globalExhausted
+
+    /**
+     * "You're #N" without walking the board: count the rows that beat this account.
+     *
+     * Matches the web dashboard (`data.js` `globalRank`). The `orderBy` is what makes
+     * the query use the composite index that already exists (`weekKey` ASC, `weekUm`
+     * DESC) instead of demanding a second one. Returns null when the count is
+     * unavailable — offline, or the index is missing — so the caller can fall back to
+     * the position in the pages it already loaded. A non-positive score is unranked.
+     */
+    suspend fun globalRank(period: Period): Int? {
+        return try {
+            val myScore = publishedScore(period)
+            if (myScore <= 0L) return null
+            val snap = rankQuery(period, myScore).count().get(AggregateSource.SERVER).await()
+            (snap.count + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** This account's published score for [period], in µm. Zero when the row is absent. */
+    private suspend fun publishedScore(period: Period): Long {
+        val current = auth.currentUser?.uid ?: return 0L
+        val doc = db.collection("users").document(current).get().await()
+        if (!doc.exists()) return 0L
+        return doc.toEntry(densityDpi).score(period)
+    }
+
+    /**
+     * Rows strictly ahead of [myScore]. Inequality and `orderBy` are the same field,
+     * descending, so the query matches the index the paged board already uses.
+     */
+    private fun rankQuery(period: Period, myScore: Long): Query {
+        val users = db.collection("users")
+        return when (period) {
+            Period.WEEK -> users
+                .whereEqualTo("weekKey", weekKey())
+                .whereGreaterThan("weekUm", myScore)
+                .orderBy("weekUm", Query.Direction.DESCENDING)
+            Period.MONTH -> users
+                .whereEqualTo("monthKey", monthKey())
+                .whereGreaterThan("monthUm", myScore)
+                .orderBy("monthUm", Query.Direction.DESCENDING)
+            Period.ALL_TIME -> users
+                .whereGreaterThan("totalUm", myScore)
+                .orderBy("totalUm", Query.Direction.DESCENDING)
+        }
+    }
 
     /**
      * Ordered on the µm fields — the only unit that compares across clients (contract §1).

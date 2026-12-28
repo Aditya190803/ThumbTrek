@@ -20,7 +20,7 @@
  */
 
 import {
-  allRows, clearPushed, dayTotals, getMeta, pushedTotals, recordPushed, setMeta,
+  allRows, clearPushed, dayTotals, getMeta, pushedTotals, recordPushed, rowsForDate, setMeta,
 } from './db.js';
 import { anonymousHandle, friendCode } from './identity.js';
 import {
@@ -44,6 +44,12 @@ export const MAX_APPS_PER_DAY = 64;
 
 /** Firestore allows 500 writes per commit; well under it keeps request bodies small too. */
 const WRITES_PER_COMMIT = 200;
+
+/**
+ * Below this, one date-index read per dirty day is cheaper than materialising every
+ * row ever stored. A first opt-in backfills the whole history and takes the scan.
+ */
+const PER_DATE_FETCH_LIMIT = 30;
 
 const META_STATE = 'syncState';
 
@@ -128,6 +134,25 @@ export function dirtyDays(totals, pushed) {
     if (pushed.get(date) !== um) dates.push(date);
   }
   return dates.sort();
+}
+
+/**
+ * Rows for the days a sync is about to push, grouped by date.
+ *
+ * A handful of dirty days is an index read each. A backfill of the whole history is
+ * one scan: dozens of index reads cost more than reading the table once.
+ */
+async function rowsByDirtyDate(dates) {
+  if (dates.length < PER_DATE_FETCH_LIMIT) {
+    const groups = await Promise.all(dates.map((date) => rowsForDate(date)));
+    return new Map(dates.map((date, index) => [date, groups[index]]));
+  }
+  const byDate = new Map();
+  for (const row of await allRows()) {
+    if (!byDate.has(row.date)) byDate.set(row.date, []);
+    byDate.get(row.date).push(row);
+  }
+  return byDate;
 }
 
 /**
@@ -309,12 +334,7 @@ export async function syncNow({ force = false } = {}) {
     // --- day documents (contract §3, the private ledger) ---------------------------
     const dates = dirtyDays(totals, await pushedTotals());
     if (dates.length > 0) {
-      const rows = await allRows();
-      const byDate = new Map();
-      for (const row of rows) {
-        if (!byDate.has(row.date)) byDate.set(row.date, []);
-        byDate.get(row.date).push(row);
-      }
+      const byDate = await rowsByDirtyDate(dates);
       const now = new Date();
       const writes = dates.map((date) => {
         const data = buildDayDocument(date, byDate.get(date) ?? [], now);

@@ -204,14 +204,30 @@ function renderBreakdown() {
   );
 }
 
+/** How many days the log builds before the reader asks for earlier ones. */
+const DAY_LOG_PAGE = 90;
+
+let dayLogLimit = DAY_LOG_PAGE;
+let dayLogFor = null;
+
 function renderDayLog(byDate) {
+  const uid = state.user?.uid ?? null;
+  if (uid !== dayLogFor) {
+    dayLogFor = uid;
+    dayLogLimit = DAY_LOG_PAGE;
+  }
   const dates = [...byDate.keys()].sort().reverse();
-  const peak = Math.max(...byDate.values(), 0);
+  const shown = dates.slice(0, dayLogLimit);
+  // The bar scale is the longest day in the whole history, so loading more does not
+  // resize the rows already on screen. A loop, not a spread: a long log would overflow
+  // the argument limit.
+  let peak = 0;
+  for (const um of byDate.values()) if (um > peak) peak = um;
   const target = byId('daylog-rows');
   byId('daylog-count').textContent = `${dates.length} ${dates.length === 1 ? 'day' : 'days'}`;
   let month = null;
   const nodes = [];
-  for (const date of dates) {
+  for (const date of shown) {
     const thisMonth = monthKey(date);
     if (thisMonth !== month) {
       month = thisMonth;
@@ -225,6 +241,21 @@ function renderDayLog(byDate) {
         value: formatDistance(metersFromUm(um)),
         fraction: peak > 0 ? um / peak : 0,
         current: date === state.today,
+      }),
+    );
+  }
+  if (shown.length < dates.length) {
+    const left = dates.length - shown.length;
+    nodes.push(
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost daylog-more',
+        text: `Load more (${left} earlier)`,
+        onclick: () => {
+          dayLogLimit += DAY_LOG_PAGE;
+          renderDayLog(byDate);
+          byId('daylog-rows').querySelector('.daylog-more')?.focus();
+        },
       }),
     );
   }

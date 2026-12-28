@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.thumbtrek.app.data.Prefs
 import com.thumbtrek.app.data.ScrollDatabase
+import com.thumbtrek.app.social.FriendGraph
 import com.thumbtrek.app.social.FriendRequest
 import com.thumbtrek.app.social.LeaderboardEntry
 import com.thumbtrek.app.social.Period
@@ -23,6 +24,8 @@ import com.thumbtrek.app.stats.totalThisMonth
 import com.thumbtrek.app.stats.totalThisWeek
 import com.thumbtrek.app.stats.weekKey
 import com.thumbtrek.app.work.SocialNotifier
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
@@ -260,18 +263,26 @@ class SocialViewModel(app: Application) : AndroidViewModel(app) {
         if (!published()) return
         guarded("Couldn't load leaderboard") {
             val current = state.value
-            val sync = repo.syncScore(current.weekPx, current.monthPx, current.totalPx)
-            board.value = board.value.copy(sync = sync)
-            val rows = dao.allRows()
-            repo.syncDays(rows)
-            board.value = board.value.copy(
-                sync = sync.copy(lastSyncedAt = prefs.lastSyncedAt.takeIf { it > 0L }),
-            )
-            loadBoard()
-            // The extras ride along last and never fail the board: a limit or a group that
-            // could not be reached is retried on the next sync.
-            runCatching { account.syncSharedLimit() }
-            runCatching { account.publishProgress(account.myGroups(), rows) }
+            coroutineScope {
+                // One read of the friend list for the identity stamp and the board that
+                // follows. It runs alongside the score write; the stamp consumes it at
+                // the end of syncScore, which is where a failed read used to surface.
+                val graphDeferred = async { repo.friendGraph() }
+                val sync = repo.syncScore(current.weekPx, current.monthPx, current.totalPx) {
+                    graphDeferred.await().accepted
+                }
+                board.value = board.value.copy(sync = sync)
+                val rows = dao.allRows()
+                repo.syncDays(rows)
+                board.value = board.value.copy(
+                    sync = sync.copy(lastSyncedAt = prefs.lastSyncedAt.takeIf { it > 0L }),
+                )
+                loadBoard(graphDeferred.await())
+                // The extras ride along last and never fail the board: a limit or a group that
+                // could not be reached is retried on the next sync.
+                runCatching { account.syncSharedLimit() }
+                runCatching { account.publishProgress(account.myGroups(), rows) }
+            }
         }
     }
 
@@ -281,50 +292,52 @@ class SocialViewModel(app: Application) : AndroidViewModel(app) {
         return if (index >= 0) offset + index + 1 else null
     }
 
-    private suspend fun loadBoard() {
+    private suspend fun loadBoard(preloaded: FriendGraph? = null) {
         val scope = board.value.scope
         val period = board.value.period
-        val friends = repo.friendUids()
+        coroutineScope {
+            // The friend list, the page, the rank count and the podium do not depend on
+            // each other. Rank is a server count(), not a walk of the next pages.
+            val graphDeferred = async { preloaded ?: repo.friendGraph() }
+            val podiumDeferred = async { repo.lastWeekPodium() }
+            val pageDeferred =
+                if (scope == Board.GLOBAL) async { repo.openGlobalBoard(period) } else null
+            val rankDeferred =
+                if (scope == Board.GLOBAL) async { repo.globalRank(period) } else null
 
-        var entries: List<LeaderboardEntry>
-        var hasMore = false
-        var rank: Int? = null
-        if (scope == Board.FRIENDS) {
-            entries = repo.friendBoard(friends, period)
-        } else {
-            entries = repo.openGlobalBoard(period)
-            rank = findMyRank(entries)
-            // Walk a few pages so "you're #N" works even when you're outside page one.
-            var walks = 0
-            while (rank == null && repo.globalHasMore() && walks < MAX_RANK_WALKS) {
-                val page = repo.nextGlobalPage(period)
-                if (page.isEmpty()) break
-                rank = findMyRank(page, offset = entries.size)
-                entries += page
-                walks++
+            val graph = graphDeferred.await()
+            val requestsDeferred = async { repo.incomingRequests(graph) }
+
+            val entries: List<LeaderboardEntry>
+            val hasMore: Boolean
+            val rank: Int?
+            if (scope == Board.FRIENDS) {
+                entries = repo.friendBoard(graph.accepted, period, graph.identities)
+                hasMore = false
+                rank = null
+            } else {
+                entries = pageDeferred?.await().orEmpty()
+                hasMore = repo.globalHasMore()
+                // Count is the rank the web dashboard shows. When it is unavailable
+                // (offline, missing index) the position on the loaded page still works
+                // for anyone already on it.
+                rank = rankDeferred?.await() ?: findMyRank(entries)
             }
-            hasMore = repo.globalHasMore()
+            val requests = requestsDeferred.await()
+            board.value = BoardState(
+                scope = scope,
+                period = period,
+                entries = entries,
+                hasMore = hasMore,
+                myRank = rank,
+                friendCount = graph.accepted.size,
+                requests = requests,
+                podium = podiumDeferred.await(),
+                // Loading a board doesn't re-read the source split; carry the last sync's.
+                sync = board.value.sync,
+            )
+            maybeNotify(requests, rank)
         }
-
-        val requests = repo.incomingRequests()
-        val podium = repo.lastWeekPodium()
-        board.value = BoardState(
-            scope = scope,
-            period = period,
-            entries = entries,
-            hasMore = hasMore,
-            myRank = rank,
-            friendCount = friends.size,
-            requests = requests,
-            podium = podium,
-            // Loading a board doesn't re-read the source split; carry the last sync's.
-            sync = board.value.sync,
-        )
-        maybeNotify(requests, rank)
-    }
-
-    private companion object {
-        const val MAX_RANK_WALKS = 8
     }
 
     /**

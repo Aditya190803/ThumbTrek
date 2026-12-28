@@ -213,20 +213,36 @@ export function dailyBuckets(days, dayCount = 7, today = todayIso()) {
   }));
 }
 
+/** Whole days from [fromIso] to [toIso]. Both are `yyyy-MM-dd`, so UTC midnight is exact. */
+function daysBetween(fromIso, toIso) {
+  return Math.round((toDate(toIso) - toDate(fromIso)) / DAY_MS);
+}
+
+/** Whole months from [fromMonth] to [toMonth], both `yyyy-MM`. */
+function monthsBetween(fromMonth, toMonth) {
+  const [fy, fm] = fromMonth.split('-').map(Number);
+  const [ty, tm] = toMonth.split('-').map(Number);
+  return (ty - fy) * 12 + (tm - fm);
+}
+
 /** The last [weekCount] ISO weeks (Monday–Sunday), oldest first, zero-filled. */
 export function weeklyBuckets(days, weekCount = 8, today = todayIso()) {
   if (weekCount <= 0) return [];
   const map = asDayMap(days);
   const thisMonday = mondayOf(today);
+  const startMonday = addDays(thisMonday, -7 * (weekCount - 1));
+  const endSunday = addDays(thisMonday, 6);
   const out = [];
-  for (let back = weekCount - 1; back >= 0; back--) {
-    const monday = addDays(thisMonday, -7 * back);
-    const sunday = addDays(monday, 6);
-    let sum = 0;
-    for (const [date, um] of map) {
-      if (date >= monday && date <= sunday) sum += um;
-    }
-    out.push({ key: weekKey(monday), label: dayLabel(monday), um: sum });
+  for (let index = 0; index < weekCount; index++) {
+    const monday = addDays(startMonday, 7 * index);
+    out.push({ key: weekKey(monday), label: dayLabel(monday), um: 0 });
+  }
+  // One pass over the days. The week index is the distance from the first Monday,
+  // not a scan of every bucket for every day.
+  for (const [date, um] of map) {
+    if (date < startMonday || date > endSunday) continue;
+    const index = Math.floor(daysBetween(startMonday, date) / 7);
+    if (index >= 0 && index < weekCount) out[index].um += um;
   }
   return out;
 }
@@ -236,14 +252,17 @@ export function monthlyBuckets(days, monthCount = 6, today = todayIso()) {
   if (monthCount <= 0) return [];
   const map = asDayMap(days);
   const thisMonth = monthKey(today);
+  const startMonth = addMonths(thisMonth, -(monthCount - 1));
   const out = [];
-  for (let back = monthCount - 1; back >= 0; back--) {
-    const month = addMonths(thisMonth, -back);
-    let sum = 0;
-    for (const [date, um] of map) {
-      if (monthKey(date) === month) sum += um;
-    }
-    out.push({ key: month, label: monthLabel(month), um: sum });
+  for (let index = 0; index < monthCount; index++) {
+    const month = addMonths(startMonth, index);
+    out.push({ key: month, label: monthLabel(month), um: 0 });
+  }
+  for (const [date, um] of map) {
+    const month = monthKey(date);
+    if (month < startMonth || month > thisMonth) continue;
+    const index = monthsBetween(startMonth, month);
+    if (index >= 0 && index < monthCount) out[index].um += um;
   }
   return out;
 }

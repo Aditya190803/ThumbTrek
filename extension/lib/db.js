@@ -16,21 +16,27 @@
  *
  * ## Stores
  *
- *  - `days`   -- keyPath `['date', 'domain']`, the composite primary key from Room.
- *                `{ date, domain, um }`. µm, integer, never a float (contract §1).
- *  - `pushed` -- keyPath `date`. `{ date, um }`: what the server was last told each day's
- *                total was. Which days need pushing is then a *fingerprint comparison*
- *                (`SyncModel.dirtyDays`) rather than a flag someone has to remember to set:
- *                rows only ever accumulate, so no per-site figure inside a day can change
- *                without changing the day's total. An empty store means "push everything",
- *                which is exactly what a first opt-in and a re-opt-in both want.
- *  - `meta`   -- keyPath `key`. Sync bookkeeping that must survive a browser restart.
+ *  - `days`         -- keyPath `['date', 'domain']`, the composite primary key from Room.
+ *                      `{ date, domain, um }`. µm, integer, never a float (contract §1).
+ *  - `daily_totals` -- keyPath `date`. `{ date, um }`: the sum of that day's rows, kept
+ *                      in the same transaction as every write to `days`. `dayTotals()`
+ *                      then reads one row per day instead of opening a cursor over every
+ *                      site. Schema version 2 backfills this from `days` on upgrade.
+ *  - `pushed`       -- keyPath `date`. `{ date, um }`: what the server was last told each
+ *                      day's total was. Which days need pushing is then a *fingerprint
+ *                      comparison* (`SyncModel.dirtyDays`) rather than a flag someone has
+ *                      to remember to set: rows only ever accumulate, so no per-site figure
+ *                      inside a day can change without changing the day's total. An empty
+ *                      store means "push everything", which is exactly what a first opt-in
+ *                      and a re-opt-in both want.
+ *  - `meta`         -- keyPath `key`. Sync bookkeeping that must survive a browser restart.
  */
 
 const DB_NAME = 'thumbtrek';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 export const STORE_DAYS = 'days';
+export const STORE_DAILY_TOTALS = 'daily_totals';
 export const STORE_PUSHED = 'pushed';
 export const STORE_META = 'meta';
 
@@ -40,8 +46,9 @@ function open() {
   if (handle) return handle;
   handle = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
       const db = request.result;
+      const tx = request.transaction;
       if (!db.objectStoreNames.contains(STORE_DAYS)) {
         const days = db.createObjectStore(STORE_DAYS, { keyPath: ['date', 'domain'] });
         // Every read is either "one day" or "all days"; a date index serves the first
@@ -53,6 +60,13 @@ function open() {
       }
       if (!db.objectStoreNames.contains(STORE_META)) {
         db.createObjectStore(STORE_META, { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains(STORE_DAILY_TOTALS)) {
+        const totals = db.createObjectStore(STORE_DAILY_TOTALS, { keyPath: 'date' });
+        // A brand-new database has no rows. An upgrade from version 1 must fold every
+        // existing `days` record into the new store before the version commits, or the
+        // next `dayTotals()` would read an empty map over a full history.
+        if (event.oldVersion >= 1) backfillDailyTotals(tx, totals);
       }
     };
     request.onsuccess = () => {
@@ -94,6 +108,27 @@ const promise = (request) => new Promise((resolve, reject) => {
 });
 
 /**
+ * Sums every `days` row into `daily_totals` inside the upgrade transaction.
+ *
+ * The cursor is scheduled before `onupgradeneeded` returns, so the puts stay on that
+ * transaction and the version does not commit until the backfill finishes or aborts.
+ */
+function backfillDailyTotals(tx, totals) {
+  const sums = new Map();
+  const request = tx.objectStore(STORE_DAYS).openCursor();
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (!cursor) {
+      for (const [date, um] of sums) totals.put({ date, um });
+      return;
+    }
+    const { date, um } = cursor.value ?? {};
+    if (date) sums.set(date, (sums.get(date) ?? 0) + (Number(um) || 0));
+    cursor.continue();
+  };
+}
+
+/**
  * Add `um` to `(date, domain)`, creating the row if it is new.
  *
  * This is `ScrollDao.accumulate` -- one transaction, so two concurrent flushes from two
@@ -103,12 +138,20 @@ const promise = (request) => new Promise((resolve, reject) => {
  */
 export async function accumulate(date, domain, um) {
   if (!(um > 0)) return;
-  await run([STORE_DAYS], 'readwrite', (tx) => {
+  await run([STORE_DAYS, STORE_DAILY_TOTALS], 'readwrite', (tx) => {
     const days = tx.objectStore(STORE_DAYS);
-    const get = days.get([date, domain]);
-    get.onsuccess = () => {
-      const existing = get.result;
+    const totals = tx.objectStore(STORE_DAILY_TOTALS);
+    const rowGet = days.get([date, domain]);
+    rowGet.onsuccess = () => {
+      const existing = rowGet.result;
       days.put({ date, domain, um: (existing?.um ?? 0) + um });
+    };
+    // The day's total grows by exactly what this call adds, whether or not the site
+    // row already existed. Reading it in the same transaction keeps the two stores
+    // from diverging if the commit aborts.
+    const totalGet = totals.get(date);
+    totalGet.onsuccess = () => {
+      totals.put({ date, um: (totalGet.result?.um ?? 0) + um });
     };
   });
 }
@@ -120,14 +163,33 @@ export async function accumulate(date, domain, um) {
  */
 export async function restoreRows(rows) {
   if (rows.length === 0) return;
-  await run([STORE_DAYS], 'readwrite', (tx) => {
+  await run([STORE_DAYS, STORE_DAILY_TOTALS], 'readwrite', (tx) => {
     const days = tx.objectStore(STORE_DAYS);
-    for (const row of rows) {
+    const totals = tx.objectStore(STORE_DAILY_TOTALS);
+    // One row at a time. Two sites on the same day both read the total before either
+    // writes it, and the second delta would be lost. A later row for the same key also
+    // has to see the value the earlier row just kept.
+    const queue = rows.slice();
+    const step = () => {
+      const row = queue.shift();
+      if (!row) return;
       const get = days.get([row.date, row.domain]);
       get.onsuccess = () => {
-        if ((get.result?.um ?? 0) < row.um) days.put({ date: row.date, domain: row.domain, um: row.um });
+        const previous = get.result?.um ?? 0;
+        if (previous >= row.um) {
+          step();
+          return;
+        }
+        days.put({ date: row.date, domain: row.domain, um: row.um });
+        const delta = row.um - previous;
+        const totalGet = totals.get(row.date);
+        totalGet.onsuccess = () => {
+          totals.put({ date: row.date, um: (totalGet.result?.um ?? 0) + delta });
+          step();
+        };
       };
-    }
+    };
+    step();
   });
 }
 
@@ -152,21 +214,19 @@ export async function allRows() {
 
 /**
  * `Map<dateKey, totalUm>` over all of history -- what every stats function takes.
- * Aggregated with a cursor rather than `getAll()` so the whole table is never materialised
- * as objects just to be summed.
+ *
+ * One `getAll()` of `daily_totals` (a row per day) rather than a cursor that crosses
+ * the process boundary once per site row. Key order is the date, which is the order
+ * the old cursor produced, so a tie in `personalRecord` still keeps the earlier day.
  */
 export async function dayTotals() {
-  return run([STORE_DAYS], 'readonly', (tx, done) => {
-    const totals = new Map();
-    const request = tx.objectStore(STORE_DAYS).openCursor();
-    request.onsuccess = () => {
-      const cursor = request.result;
-      if (!cursor) return done(totals);
-      const { date, um } = cursor.value;
-      totals.set(date, (totals.get(date) ?? 0) + um);
-      cursor.continue();
-    };
+  const rows = await run([STORE_DAILY_TOTALS], 'readonly', (tx, done) => {
+    const request = tx.objectStore(STORE_DAILY_TOTALS).getAll();
+    request.onsuccess = () => done(request.result);
   });
+  const totals = new Map();
+  for (const row of rows ?? []) totals.set(row.date, row.um);
+  return totals;
 }
 
 /** `Map<dateKey, um>`: what the server was last told. Empty means "nothing pushed yet". */
@@ -225,8 +285,9 @@ export async function setMeta(key, value) {
  * working instead of blocking on a delete that never completes.
  */
 export async function wipeLocalData() {
-  await run([STORE_DAYS, STORE_PUSHED, STORE_META], 'readwrite', (tx) => {
+  await run([STORE_DAYS, STORE_DAILY_TOTALS, STORE_PUSHED, STORE_META], 'readwrite', (tx) => {
     tx.objectStore(STORE_DAYS).clear();
+    tx.objectStore(STORE_DAILY_TOTALS).clear();
     tx.objectStore(STORE_PUSHED).clear();
     tx.objectStore(STORE_META).clear();
   });

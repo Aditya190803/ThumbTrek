@@ -5,6 +5,7 @@ import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.time.temporal.WeekFields
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -230,14 +231,18 @@ fun weeklyBuckets(
 ): List<Bucket> {
     if (weekCount <= 0) return emptyList()
     val thisMonday = today.with(DayOfWeek.MONDAY)
-    return (weekCount - 1 downTo 0).map { back ->
-        val monday = thisMonday.minusWeeks(back.toLong())
-        val sunday = monday.plusDays(6)
-        Bucket(
-            weekKey(monday),
-            DAY_LABEL.format(monday),
-            days.filterKeys { it in monday..sunday }.values.sum(),
-        )
+    val startMonday = thisMonday.minusWeeks((weekCount - 1).toLong())
+    val endSunday = thisMonday.plusDays(6)
+    val sums = LongArray(weekCount)
+    // One pass. The bucket is how many weeks the day sits after the first Monday.
+    for ((date, pixels) in days) {
+        if (date < startMonday || date > endSunday) continue
+        val index = (ChronoUnit.DAYS.between(startMonday, date) / 7).toInt()
+        if (index in sums.indices) sums[index] += pixels
+    }
+    return List(weekCount) { index ->
+        val monday = startMonday.plusWeeks(index.toLong())
+        Bucket(weekKey(monday), DAY_LABEL.format(monday), sums[index])
     }
 }
 
@@ -249,13 +254,17 @@ fun monthlyBuckets(
 ): List<Bucket> {
     if (monthCount <= 0) return emptyList()
     val thisMonth = YearMonth.from(today)
-    return (monthCount - 1 downTo 0).map { back ->
-        val month = thisMonth.minusMonths(back.toLong())
-        Bucket(
-            month.toString(),
-            month.format(MONTH_LABEL),
-            days.filterKeys { YearMonth.from(it) == month }.values.sum(),
-        )
+    val startMonth = thisMonth.minusMonths((monthCount - 1).toLong())
+    val sums = LongArray(monthCount)
+    for ((date, pixels) in days) {
+        val month = YearMonth.from(date)
+        if (month < startMonth || month > thisMonth) continue
+        val index = (month.year - startMonth.year) * 12 + (month.monthValue - startMonth.monthValue)
+        if (index in sums.indices) sums[index] += pixels
+    }
+    return List(monthCount) { index ->
+        val month = startMonth.plusMonths(index.toLong())
+        Bucket(month.toString(), month.format(MONTH_LABEL), sums[index])
     }
 }
 
